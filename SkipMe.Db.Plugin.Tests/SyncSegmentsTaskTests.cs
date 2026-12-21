@@ -8,6 +8,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Tasks;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Moq.Protected;
@@ -26,10 +27,11 @@ public sealed class SyncSegmentsTaskTests
     [InlineData(false, false, "TaskExtractMediaSegments")]
     public async Task SuccessfulSyncQueuesOwnerAfterReplacingData(bool integrated, bool noResults, string expectedTask)
     {
-        await RunSyncAsync(integrated, noResults ? "[null]" : "[{\"intro\":[{\"start_ms\":1000,\"end_ms\":2000}]}]", HttpStatusCode.OK, (store, item, manager) =>
+        await RunSyncAsync(integrated, noResults ? "[null]" : "[{\"intro\":[{\"start_ms\":1000,\"end_ms\":2000}]}]", HttpStatusCode.OK, (store, item, cachedItem, manager) =>
         {
             manager.Verify(value => value.QueueScheduledTask(It.Is<IScheduledTask>(task => task.Key == expectedTask), It.IsAny<TaskOptions>()), Times.Once);
             manager.Verify(value => value.QueueScheduledTask(It.IsAny<IScheduledTask>(), It.IsAny<TaskOptions>()), Times.Once);
+            Assert.Null(store.GetSegments(cachedItem.Id));
             if (noResults)
             {
                 Assert.Null(store.GetSegments(item.Id));
@@ -44,24 +46,27 @@ public sealed class SyncSegmentsTaskTests
     [Fact]
     public async Task FailedSyncKeepsDataAndDoesNotQueueDetection()
     {
-        await RunSyncAsync(true, "{}", HttpStatusCode.ServiceUnavailable, (store, item, manager) =>
+        await RunSyncAsync(true, "{}", HttpStatusCode.ServiceUnavailable, (store, item, cachedItem, manager) =>
         {
             manager.Verify(value => value.QueueScheduledTask(It.IsAny<IScheduledTask>(), It.IsAny<TaskOptions>()), Times.Never);
-            Assert.Equal(500, Assert.Single(store.GetSegments(item.Id)!).StartMs);
+            Assert.Equal(500, Assert.Single(store.GetSegments(cachedItem.Id)!).StartMs);
         });
     }
 
-    private static async Task RunSyncAsync(bool integrated, string json, HttpStatusCode status, Action<SegmentStore, Movie, Mock<ITaskManager>> verify)
+    private static async Task RunSyncAsync(bool integrated, string json, HttpStatusCode status, Action<SegmentStore, Movie, Movie, Mock<ITaskManager>> verify)
     {
         var directory = Path.Combine(Path.GetTempPath(), "skipme-sync-tests", Guid.NewGuid().ToString("N"));
         var paths = Mock.Of<IApplicationPaths>(value => value.DataPath == directory);
+        SegmentStore? store = null;
         try
         {
-            using var store = new SegmentStore(paths, NullLogger<SegmentStore>.Instance);
+            var activeStore = new SegmentStore(paths, NullLogger<SegmentStore>.Instance);
+            store = activeStore;
             var item = new Movie { Id = Guid.NewGuid(), RunTimeTicks = TimeSpan.FromMinutes(90).Ticks, ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "123" } };
-            await store.ReplaceAllAsync(new Dictionary<Guid, List<StoredSegment>>
+            var cachedItem = new Movie { Id = Guid.NewGuid(), RunTimeTicks = TimeSpan.FromMinutes(90).Ticks, ProviderIds = new Dictionary<string, string> { ["Tmdb"] = "456" } };
+            await activeStore.ReplaceAllAsync(new Dictionary<Guid, List<StoredSegment>>
             {
-                [item.Id] = [new() { Type = "intro", StartMs = 500, EndMs = 900 }]
+                [cachedItem.Id] = [new() { Type = "intro", StartMs = 500, EndMs = 900 }]
             });
             var library = new Mock<ILibraryManager>();
             library.Setup(value => value.GetItemList(It.IsAny<InternalItemsQuery>())).Returns((InternalItemsQuery query) => query.IncludeItemTypes.Contains(BaseItemKind.Movie) ? [item] : []);
@@ -74,16 +79,18 @@ public sealed class SyncSegmentsTaskTests
             var task = new SyncSegmentsTask(
                 library.Object,
                 new SkipMeApiClient(factory, NullLogger<SkipMeApiClient>.Instance),
-                store,
+                activeStore,
                 new SegmentRefreshService(manager.Object, NullLogger<SegmentRefreshService>.Instance, integrated),
                 NullLogger<SyncSegmentsTask>.Instance);
 
             await task.ExecuteAsync(new Progress<double>(), CancellationToken.None);
 
-            verify(store, item, manager);
+            verify(activeStore, item, cachedItem, manager);
         }
         finally
         {
+            store?.Dispose();
+            SqliteConnection.ClearAllPools();
             Directory.Delete(directory, true);
         }
     }

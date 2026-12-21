@@ -173,6 +173,7 @@ required at build time through the `SkipMeApiUrl` MSBuild property or the
 
 ```powershell
 npm ci --prefix web
+npm test --prefix web
 dotnet restore SkipMe.Db.Plugin.sln
 dotnet build SkipMe.Db.Plugin.sln --configuration Release --no-restore -p:SkipMeApiUrl=https://your-skipme-service.example
 dotnet test SkipMe.Db.Plugin.sln --configuration Release --no-build

@@ -37,6 +37,10 @@ jobs:
         run: npm ci
         working-directory: web
 
+      - name: Test dashboard lifecycle
+        run: npm test
+        working-directory: web
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
         with:

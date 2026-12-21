@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "build": "tsc && vite build",
+    "test": "npm run build && node --test tests/*.test.mjs",
     "dev": "vite"
   },
   "devDependencies": {
+    "jsdom": "26.1.0",
     "typescript": "~5.8.3",
     "vite": "^6.3.5"
   }

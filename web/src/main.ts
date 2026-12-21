@@ -53,6 +53,7 @@ const seasonCache = new Map<string, BaseItem[]>();
 let searchDebounce = 0;
 let initRunning = false;
 let configLoaded = false;
+let pageGeneration = 0;
 let eventsWired = false;
 let activeTab: "sync" | "share" = "sync";
 let filteredSeriesIds = new Set<string>();
@@ -721,6 +722,7 @@ function isSkipMeEnabledForLibrary(
 // ── Initialisation ─────────────────────────────────────────────────────────────
 function init(): void {
   if (initRunning) return;
+  const generation = pageGeneration;
   initRunning = true;
   show("skipme-loading");
   hide("skipme-error");
@@ -736,6 +738,7 @@ function init(): void {
         fetchLibraries().catch(() => [] as LibraryView[]),
         fetchVirtualFolders().catch(() => [] as VirtualFolderInfo[]),
       ]);
+      if (generation !== pageGeneration) return;
 
       disabledSeriesIds = new Set(config.DisabledSeriesIds ?? []);
       disabledSeasonIds = new Set(config.DisabledSeasonIds ?? []);
@@ -799,6 +802,7 @@ function init(): void {
       });
 
       const sectionResults = await Promise.all(sectionPromises);
+      if (generation !== pageGeneration) return;
 
       // Build unified sections, skipping empty libraries.
       // Sort: tvshows first (0), movies second (1), other last (2).
@@ -860,18 +864,22 @@ function init(): void {
       loadBadgeCounts();
     })
     .catch((err: unknown) => {
+      if (generation !== pageGeneration) return;
       console.error("[SkipMe.db] Failed to initialise settings page:", err);
       show("skipme-error");
     })
     .finally(() => {
+      if (generation !== pageGeneration) return;
       initRunning = false;
       hide("skipme-loading");
     });
 }
 
 function loadBadgeCounts(): void {
+  const generation = pageGeneration;
   fetchSegmentCounts()
     .then((counts) => {
+      if (generation !== pageGeneration) return;
       syncedSegmentCounts = counts;
       if (activeTab === "sync") renderLibrarySections();
     })
@@ -881,6 +889,7 @@ function loadBadgeCounts(): void {
 
   fetchShareableSegmentCounts()
     .then((counts) => {
+      if (generation !== pageGeneration) return;
       shareableSegmentCounts = counts;
       if (activeTab === "share") renderLibrarySections();
     })
@@ -894,6 +903,7 @@ function save(): void {
   const btn = byId<HTMLButtonElement>("skipme-save-btn");
   const integrationCheckbox = byId<HTMLInputElement>("skipme-intro-skipper-integration");
   if (!btn || !integrationCheckbox || !configLoaded || btn.disabled) return;
+  const generation = pageGeneration;
   const integrationEnabled = integrationCheckbox.checked;
   let integrationChanged = false;
   btn.disabled = true;
@@ -903,6 +913,7 @@ function save(): void {
   Promise.resolve()
     .then(() => loadConfig())
     .then((config) => {
+      if (generation !== pageGeneration) return;
       integrationChanged = (config.EnableIntroSkipperIntegration === true) !== integrationEnabled;
       config.EnableIntroSkipperIntegration = integrationEnabled;
       config.DisabledSeriesIds = Array.from(disabledSeriesIds);
@@ -911,17 +922,22 @@ function save(): void {
       config.EnabledSpecialsSeasonIds = Array.from(enabledSpecialsSeasonIds);
       return saveConfig(config);
     })
-    .then(() => setStatus(
-      integrationChanged
-        ? "Settings saved. Restart Jellyfin to apply the Intro Skipper integration change."
-        : "Settings saved.",
-      "ok",
-    ))
+    .then(() => {
+      if (generation !== pageGeneration) return;
+      setStatus(
+        integrationChanged
+          ? "Settings saved. Restart Jellyfin to apply the Intro Skipper integration change."
+          : "Settings saved.",
+        "ok",
+      );
+    })
     .catch((err: unknown) => {
+      if (generation !== pageGeneration) return;
       console.error("[SkipMe.db] Failed to save settings:", err);
       setStatus("Failed to save — please try again.", "err");
     })
     .finally(() => {
+      if (generation !== pageGeneration) return;
       btn.disabled = false;
       integrationCheckbox.disabled = false;
     });
@@ -1085,6 +1101,7 @@ function wireEvents(): void {
 let destroyPage: (() => void) | null = null;
 
 function mountPage(rootEl: HTMLElement): void {
+  pageGeneration++;
   destroyPage?.();
   destroyPage = null;
 
@@ -1120,6 +1137,8 @@ function mountPage(rootEl: HTMLElement): void {
 }
 
 function unmountPage(): void {
+  pageGeneration++;
+  configLoaded = false;
   destroyPage?.();
   destroyPage = null;
 }

@@ -22,7 +22,7 @@ namespace SkipMe.Db.Plugin.Tasks;
 /// Scheduled task that syncs segment timestamps from the SkipMe.db API into the local segment store
 /// for every movie and TV episode present on the Jellyfin server.
 /// </summary>
-public class SyncSegmentsTask : IScheduledTask
+public class SyncSegmentsTask : IScheduledTask, IConfigurableScheduledTask
 {
     /// <summary>Maximum duration difference in milliseconds for a series segment to match a media file (±5 s).</summary>
     private const long SeriesDurationToleranceMs = 5000;
@@ -31,6 +31,10 @@ public class SyncSegmentsTask : IScheduledTask
     private const double MovieResponseProcessingProgressEnd = 55.0;
     private const double ShowLookupProgressEnd = 90.0;
     private const double ResponseProcessingProgressEnd = 95.0;
+    private static readonly TimeSpan MinimumExecutionInterval = TimeSpan.FromHours(8);
+
+    /// <summary>Stable task key used to identify the scheduled task.</summary>
+    internal const string TaskKey = "SkipMeDaily";
 
     private static readonly SemaphoreSlim SyncExecutionGate = new(1, 1);
 
@@ -66,7 +70,7 @@ public class SyncSegmentsTask : IScheduledTask
     public string Name => "Sync SkipMe.db Segment Database";
 
     /// <inheritdoc/>
-    public string Key => "SkipMeDbSync";
+    public string Key => TaskKey;
 
     /// <inheritdoc/>
     public string Description => "Fetches relevant crowd-sourced segment timestamps from the SkipMe.db API and stores them locally.";
@@ -75,14 +79,22 @@ public class SyncSegmentsTask : IScheduledTask
     public string Category => "Intro Skipper";
 
     /// <inheritdoc/>
+    public bool IsHidden => false;
+
+    /// <inheritdoc/>
+    public bool IsEnabled => true;
+
+    /// <inheritdoc/>
+    public bool IsLogged => true;
+
+    /// <inheritdoc/>
     public IEnumerable<TaskTriggerInfo> GetDefaultTriggers()
     {
         return
         [
             new TaskTriggerInfo
             {
-                Type = TaskTriggerInfoType.WeeklyTrigger,
-                DayOfWeek = DayOfWeek.Sunday,
+                Type = TaskTriggerInfoType.DailyTrigger,
                 TimeOfDayTicks = TimeSpan.FromHours(1).Ticks,
             },
         ];
@@ -99,9 +111,23 @@ public class SyncSegmentsTask : IScheduledTask
 
         try
         {
-            progress.Report(0.0);
+            var nowUtc = DateTimeOffset.UtcNow;
+            var lastAttemptUtc = _segmentStore.GetLastSyncAttemptUtc();
+            if (lastAttemptUtc is { } lastAttempt
+                && nowUtc - lastAttempt < MinimumExecutionInterval)
+            {
+                if (_logger.IsEnabled(LogLevel.Information))
+                {
+                    _logger.LogInformation(
+                        "SkipMe.db sync was requested too soon after the previous attempt; next run is allowed at {NextAllowedUtc}.",
+                        lastAttempt + MinimumExecutionInterval);
+                }
 
-            var newSegments = new Dictionary<Guid, List<StoredSegment>>();
+                return;
+            }
+
+            await _segmentStore.SetLastSyncAttemptUtcAsync(nowUtc).ConfigureAwait(false);
+            progress.Report(0.0);
 
             var movies = _libraryManager
                 .GetItemList(new InternalItemsQuery { IncludeItemTypes = [Jellyfin.Data.Enums.BaseItemKind.Movie], IsVirtualItem = false, Recursive = true })
@@ -112,6 +138,19 @@ public class SyncSegmentsTask : IScheduledTask
                 .GetItemList(new InternalItemsQuery { IncludeItemTypes = [Jellyfin.Data.Enums.BaseItemKind.Episode], IsVirtualItem = false, Recursive = true })
                 .OfType<Episode>()
                 .ToList();
+
+            // Existing segment rows are also the cache marker: only items without
+            // previously retrieved timestamps need another remote lookup. Keep the
+            // rows for items still present in the library so a partial lookup does
+            // not remove cached data during the atomic replacement below.
+            var existingSegments = _segmentStore.GetAllSegmentsByItemId();
+            var currentItemIds = movies
+                .Select(movie => movie.Id)
+                .Concat(allEpisodes.Select(episode => episode.Id))
+                .ToHashSet();
+            var newSegments = existingSegments
+                .Where(pair => currentItemIds.Contains(pair.Key))
+                .ToDictionary(pair => pair.Key, pair => pair.Value);
 
             var totalItems = movies.Count + allEpisodes.Count;
             var processed = 0;
@@ -130,6 +169,13 @@ public class SyncSegmentsTask : IScheduledTask
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
+                if (existingSegments.ContainsKey(movie.Id))
+                {
+                    processed++;
+                    ReportProgress(progress, processed, totalItems, 0.0, DiscoveryProgressEnd);
+                    continue;
+                }
+
                 var request = BuildMovieLookupRequest(movie);
                 if (request is not null)
                 {
@@ -143,6 +189,13 @@ public class SyncSegmentsTask : IScheduledTask
             foreach (var episode in allEpisodes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+
+                if (existingSegments.ContainsKey(episode.Id))
+                {
+                    processed++;
+                    ReportProgress(progress, processed, totalItems, 0.0, DiscoveryProgressEnd);
+                    continue;
+                }
 
                 if (episode.IndexNumber is { } episodeNumber && episode.ParentIndexNumber is { } seasonNumber)
                 {
@@ -179,7 +232,7 @@ public class SyncSegmentsTask : IScheduledTask
             if (_logger.IsEnabled(LogLevel.Information))
             {
                 _logger.LogInformation(
-                    "Querying SkipMe.db with {MovieLookupCount} unique movie/episode fallback lookup(s) and {ShowLookupCount} unique show lookup(s)",
+                    "Querying SkipMe.db with {MovieLookupCount} unique uncached movie/episode fallback lookup(s) and {ShowLookupCount} unique uncached show lookup(s)",
                     movieLookups.Count,
                     showLookupMap.Count);
             }
@@ -256,10 +309,15 @@ public class SyncSegmentsTask : IScheduledTask
                     ShowLookupProgressEnd);
             }
 
-            var showResult = await _apiClient.GetByShowsBatchWithStatusAsync(
-                showRequests,
-                ReportShowBatchProgress,
-                cancellationToken).ConfigureAwait(false);
+            var showResult = movieResult.UsageLimitExceeded
+                ? new ApiBatchResult<SeriesResponse>(
+                    Enumerable.Repeat<SeriesResponse?>(default, showRequests.Count).ToList(),
+                    false,
+                    true)
+                : await _apiClient.GetByShowsBatchWithStatusAsync(
+                    showRequests,
+                    ReportShowBatchProgress,
+                    cancellationToken).ConfigureAwait(false);
 
             progress.Report(ShowLookupProgressEnd);
             var processedShowLookups = 0;
@@ -302,7 +360,16 @@ public class SyncSegmentsTask : IScheduledTask
 
             if (!movieResult.Completed || !showResult.Completed)
             {
-                _logger.LogWarning("SkipMe.db sync did not complete all remote batches; keeping the existing local segment database intact.");
+                if (movieResult.UsageLimitExceeded || showResult.UsageLimitExceeded)
+                {
+                    _logger.LogWarning(
+                        "SkipMe.db sync stopped because the remote API daily usage limit was reached; keeping the existing local segment database intact.");
+                }
+                else
+                {
+                    _logger.LogWarning("SkipMe.db sync did not complete all remote batches; keeping the existing local segment database intact.");
+                }
+
                 return;
             }
 
@@ -460,8 +527,10 @@ public class SyncSegmentsTask : IScheduledTask
 
     private static int? TryGetIntProviderId(BaseItem? item, string provider)
     {
+        // Jellyfin may store negative numeric placeholders to suppress provider matching.
         if (item?.ProviderIds.TryGetValue(provider, out var raw) == true
-            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            && parsed > 0)
         {
             return parsed;
         }

@@ -51,6 +51,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<TvMazeClient>();
         serviceCollection.AddSingleton<SegmentStore>();
         serviceCollection.AddSingleton<ShareSubmissionService>();
+        serviceCollection.AddSingleton<ShareJobService>();
         serviceCollection.AddSingleton<SegmentProvider>();
         var isIntegrated = IntroSkipperRegistration.TryRegister(serviceCollection, assemblies);
         if (!isIntegrated)

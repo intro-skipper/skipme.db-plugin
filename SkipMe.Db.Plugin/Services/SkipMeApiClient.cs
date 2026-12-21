@@ -4,7 +4,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -16,40 +15,39 @@ using SkipMe.Db.Plugin.Models;
 
 namespace SkipMe.Db.Plugin.Services;
 
-/// <summary>
-/// HTTP client for the SkipMe.db API at https://db.skipme.workers.dev.
-/// Fetches crowd-sourced segment timestamps for TV series and movies.
-/// </summary>
+/// <summary>Retrieves segment timestamps from SkipMe.db.</summary>
 public class SkipMeApiClient
 {
-    private const string BaseUrl = "https://db.skipme.workers.dev";
     private const int MaxRequestBytes = 100 * 1024 * 1024;
+    // Keeps worst-case movie lookups within the worker's query limit.
+    private const int MaxItemsPerRequest = 550;
+    // Throttle batch starts to 500 ms apart.
+    private static readonly TimeSpan MinimumBatchRequestInterval = TimeSpan.FromMilliseconds(500);
 
     private static readonly JsonSerializerOptions _jsonOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private static readonly SemaphoreSlim _requestPacingLock = new(1, 1);
+    private static DateTimeOffset _lastRequestStartedUtc = DateTimeOffset.MinValue;
+
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<SkipMeApiClient> _logger;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="SkipMeApiClient"/> class.
-    /// </summary>
-    /// <param name="httpClientFactory">The HTTP client factory.</param>
-    /// <param name="logger">The logger.</param>
+    /// <summary>Initializes a new instance of the <see cref="SkipMeApiClient"/> class.</summary>
+    /// <param name="httpClientFactory">HTTP client factory.</param>
+    /// <param name="logger">Logger.</param>
     public SkipMeApiClient(IHttpClientFactory httpClientFactory, ILogger<SkipMeApiClient> logger)
     {
         _httpClientFactory = httpClientFactory;
         _logger = logger;
     }
 
-    /// <summary>
-    /// Fetches segment timestamps for many movie/episode lookups via <c>POST /v1/movies</c>.
-    /// </summary>
-    /// <param name="requests">The lookup requests.</param>
+    /// <summary>Fetches movie and episode segments in request order.</summary>
+    /// <param name="requests">Lookup requests.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A response list that aligns with the request order.</returns>
+    /// <returns>Responses aligned with <paramref name="requests"/>.</returns>
     public async Task<IReadOnlyList<MediaResponse?>> GetByMoviesBatchAsync(
         IReadOnlyList<MovieLookupRequest> requests,
         CancellationToken cancellationToken)
@@ -70,15 +68,13 @@ public class SkipMeApiClient
         Action<int>? onBatchCompleted,
         CancellationToken cancellationToken)
     {
-        return PostBatchAsync<MovieLookupRequest, MediaResponse>("/v1/movies", requests, onBatchCompleted, cancellationToken);
+        return PostBatchAsync<MovieLookupRequest, MediaResponse>("/movies", requests, onBatchCompleted, cancellationToken);
     }
 
-    /// <summary>
-    /// Fetches segment timestamps for many show lookups via <c>POST /v1/shows</c>.
-    /// </summary>
-    /// <param name="requests">The lookup requests.</param>
+    /// <summary>Fetches show segments in request order.</summary>
+    /// <param name="requests">Lookup requests.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A response list that aligns with the request order.</returns>
+    /// <returns>Responses aligned with <paramref name="requests"/>.</returns>
     public async Task<IReadOnlyList<SeriesResponse?>> GetByShowsBatchAsync(
         IReadOnlyList<ShowLookupRequest> requests,
         CancellationToken cancellationToken)
@@ -99,7 +95,7 @@ public class SkipMeApiClient
         Action<int>? onBatchCompleted,
         CancellationToken cancellationToken)
     {
-        return PostBatchAsync<ShowLookupRequest, SeriesResponse>("/v1/shows", requests, onBatchCompleted, cancellationToken);
+        return PostBatchAsync<ShowLookupRequest, SeriesResponse>("/shows", requests, onBatchCompleted, cancellationToken);
     }
 
     private async Task<ApiBatchResult<TResponse>> PostBatchAsync<TRequest, TResponse>(
@@ -115,30 +111,58 @@ public class SkipMeApiClient
 
         var results = new List<TResponse?>(requests.Count);
         var completed = true;
-        var potentialUsageLimitExceeded = false;
+        var usageLimitExceeded = false;
         var client = _httpClientFactory.CreateClient(nameof(SkipMeApiClient));
-        var url = new Uri($"{BaseUrl}{endpointPath}");
+        var url = new Uri($"{ApiConfiguration.Url.TrimEnd('/')}{endpointPath}");
 
-        foreach (var batch in ChunkRequests(requests))
+        foreach (var itemBatch in ChunkItems(requests))
         {
-            var result = await PostBatchWithFallbackAsync<TRequest, TResponse>(
+            if (usageLimitExceeded)
+            {
+                results.AddRange(Enumerable.Repeat<TResponse?>(default, itemBatch.Count));
+                completed = false;
+                continue;
+            }
+
+            await WaitForRequestSlotAsync(cancellationToken).ConfigureAwait(false);
+            var result = await PostBatchOnceAsync<TRequest, TResponse>(
                 client,
                 url,
-                batch,
+                itemBatch,
                 onBatchCompleted,
                 cancellationToken).ConfigureAwait(false);
             completed &= result.Completed;
-            potentialUsageLimitExceeded |= result.PotentialUsageLimitExceeded;
+            usageLimitExceeded |= result.UsageLimitExceeded;
             results.AddRange(result.Responses);
         }
 
-        return new ApiBatchResult<TResponse>(results, completed, potentialUsageLimitExceeded);
+        return new ApiBatchResult<TResponse>(results, completed, usageLimitExceeded);
     }
 
-    private async Task<ApiBatchResult<TResponse>> PostBatchWithFallbackAsync<TRequest, TResponse>(
+    private async Task WaitForRequestSlotAsync(CancellationToken cancellationToken)
+    {
+        await _requestPacingLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var nextAllowedRequestUtc = _lastRequestStartedUtc + MinimumBatchRequestInterval;
+            var delay = nextAllowedRequestUtc - DateTimeOffset.UtcNow;
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+
+            _lastRequestStartedUtc = DateTimeOffset.UtcNow;
+        }
+        finally
+        {
+            _requestPacingLock.Release();
+        }
+    }
+
+    private async Task<ApiBatchResult<TResponse>> PostBatchOnceAsync<TRequest, TResponse>(
         HttpClient client,
         Uri url,
-        IReadOnlyList<TRequest> batch,
+        List<TRequest> itemBatch,
         Action<int>? onBatchCompleted,
         CancellationToken cancellationToken)
     {
@@ -146,109 +170,90 @@ public class SkipMeApiClient
 
         try
         {
-            var result = await PostSingleBatchAsync<TRequest, TResponse>(client, url, batch, cancellationToken).ConfigureAwait(false);
-            onBatchCompleted?.Invoke(batch.Count);
+            var result = await PostSingleBatchAsync<TRequest, TResponse>(client, url, itemBatch, cancellationToken).ConfigureAwait(false);
+            if (result.Completed)
+            {
+                onBatchCompleted?.Invoke(itemBatch.Count);
+            }
+
             return result;
         }
         catch (Exception ex) when (ex is TaskCanceledException or OperationCanceledException)
         {
             if (cancellationToken.IsCancellationRequested)
             {
-                return FailedBatch<TResponse>(batch.Count);
+                return FailedBatch<TResponse>(itemBatch.Count);
             }
 
-            if (batch.Count <= 1)
-            {
-                if (_logger.IsEnabled(LogLevel.Warning))
-                {
-                    _logger.LogWarning(ex, "Failed to fetch {BatchCount} segment lookup(s) from SkipMe.db API {Endpoint}", batch.Count, endpoint);
-                }
-
-                return FailedBatch<TResponse>(batch.Count);
-            }
-
-            var midpoint = batch.Count / 2;
             if (_logger.IsEnabled(LogLevel.Warning))
             {
                 _logger.LogWarning(
                     ex,
-                    "Timed out fetching {BatchCount} segment lookup(s) from SkipMe.db API {Endpoint}; retrying as {FirstBatchCount} and {SecondBatchCount} lookup batch(es)",
-                    batch.Count,
-                    endpoint,
-                    midpoint,
-                    batch.Count - midpoint);
+                    "Timed out fetching {BatchCount} lookup item(s) from SkipMe.db API {Endpoint}; not retrying to avoid duplicating database work",
+                    itemBatch.Count,
+                    endpoint);
             }
 
-            var first = await PostBatchWithFallbackAsync<TRequest, TResponse>(
-                client,
-                url,
-                batch.Take(midpoint).ToList(),
-                onBatchCompleted,
-                cancellationToken).ConfigureAwait(false);
-            var second = await PostBatchWithFallbackAsync<TRequest, TResponse>(
-                client,
-                url,
-                batch.Skip(midpoint).ToList(),
-                onBatchCompleted,
-                cancellationToken).ConfigureAwait(false);
-
-            return new ApiBatchResult<TResponse>(
-                first.Responses.Concat(second.Responses).ToList(),
-                first.Completed && second.Completed,
-                first.PotentialUsageLimitExceeded || second.PotentialUsageLimitExceeded);
+            return FailedBatch<TResponse>(itemBatch.Count);
         }
         catch (HttpRequestException ex)
         {
             if (_logger.IsEnabled(LogLevel.Warning))
             {
-                _logger.LogWarning(ex, "Failed to fetch {BatchCount} segment lookup(s) from SkipMe.db API {Endpoint}", batch.Count, endpoint);
+                _logger.LogWarning(ex, "Failed to fetch {BatchCount} lookup item(s) from SkipMe.db API {Endpoint}", itemBatch.Count, endpoint);
             }
 
-            return FailedBatch<TResponse>(batch.Count);
+            return FailedBatch<TResponse>(itemBatch.Count);
         }
     }
 
     private async Task<ApiBatchResult<TResponse>> PostSingleBatchAsync<TRequest, TResponse>(
         HttpClient client,
         Uri url,
-        IReadOnlyList<TRequest> batch,
+        List<TRequest> itemBatch,
         CancellationToken cancellationToken)
     {
         var endpoint = GetEndpointName(url);
-        using var response = await client.PostAsJsonAsync(url, batch, _jsonOptions, cancellationToken).ConfigureAwait(false);
+        using var response = await client.PostAsJsonAsync(url, itemBatch, _jsonOptions, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
         {
-            var potentialUsageLimitExceeded = response.StatusCode == HttpStatusCode.InternalServerError;
+            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var usageLimitExceeded = response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
+                || (response.StatusCode == System.Net.HttpStatusCode.InternalServerError
+                    && LooksLikeUsageLimitResponse(responseBody));
+
             if (_logger.IsEnabled(LogLevel.Warning))
             {
-                if (potentialUsageLimitExceeded)
+                if (usageLimitExceeded)
                 {
                     _logger.LogWarning(
-                        "SkipMe.db API returned HTTP 500 for {Endpoint} while fetching {BatchCount} item(s); this may indicate that a usage limit was exceeded",
+                        "SkipMe.db API usage limit reached while fetching {BatchCount} item(s) from {Endpoint}: {ResponseBody}",
+                        itemBatch.Count,
                         endpoint,
-                        batch.Count);
+                        responseBody);
                 }
                 else
                 {
                     _logger.LogWarning(
-                        "SkipMe.db API returned {StatusCode} for {Endpoint} while fetching {BatchCount} item(s)",
+                        "SkipMe.db API returned {StatusCode} for {Endpoint} while fetching {BatchCount} item(s): {ResponseBody}",
                         (int)response.StatusCode,
                         endpoint,
-                        batch.Count);
+                        itemBatch.Count,
+                        responseBody);
                 }
             }
 
             return new ApiBatchResult<TResponse>(
-                Enumerable.Repeat<TResponse?>(default, batch.Count).ToList(),
+                Enumerable.Repeat<TResponse?>(default, itemBatch.Count).ToList(),
                 false,
-                potentialUsageLimitExceeded);
+                usageLimitExceeded);
         }
 
         var payload = await response.Content.ReadFromJsonAsync<List<TResponse?>>(cancellationToken).ConfigureAwait(false) ?? [];
-        if (payload.Count == batch.Count)
+        if (payload.Count == itemBatch.Count)
         {
-            // Null entries represent valid no-result lookups and retain their position in the batch.
+            // Preserve positions for no-result lookups.
             return new ApiBatchResult<TResponse>(payload, true);
         }
 
@@ -257,12 +262,12 @@ public class SkipMeApiClient
             _logger.LogWarning(
                 "SkipMe.db API response count mismatch for {Endpoint}: expected {ExpectedCount}, got {ActualCount}",
                 endpoint,
-                batch.Count,
+                itemBatch.Count,
                 payload.Count);
         }
 
-        var results = new List<TResponse?>(batch.Count);
-        for (var i = 0; i < batch.Count; i++)
+        var results = new List<TResponse?>(itemBatch.Count);
+        for (var i = 0; i < itemBatch.Count; i++)
         {
             results.Add(i < payload.Count ? payload[i] : default);
         }
@@ -275,15 +280,22 @@ public class SkipMeApiClient
         return url.Segments[^1].Trim('/');
     }
 
+    private static bool LooksLikeUsageLimitResponse(string responseBody)
+    {
+        return responseBody.Contains("usage limit", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("quota", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static ApiBatchResult<TResponse> FailedBatch<TResponse>(int count)
     {
         return new ApiBatchResult<TResponse>(Enumerable.Repeat<TResponse?>(default, count).ToList(), false);
     }
 
-    private static IEnumerable<List<TRequest>> ChunkRequests<TRequest>(IReadOnlyList<TRequest> requests)
+    private static IEnumerable<List<TRequest>> ChunkItems<TRequest>(IReadOnlyList<TRequest> requests)
     {
         var current = new List<TRequest>();
-        var currentSize = 2; // []
+        var currentSize = 2;
 
         foreach (var request in requests)
         {
@@ -293,7 +305,14 @@ public class SkipMeApiClient
                 throw new InvalidOperationException("A single SkipMe.db batch item exceeds the 100MB request size limit.");
             }
 
-            var additional = itemSize + (current.Count > 0 ? 1 : 0); // item + comma
+            if (current.Count >= MaxItemsPerRequest)
+            {
+                yield return current;
+                current = [];
+                currentSize = 2;
+            }
+
+            var additional = itemSize + (current.Count > 0 ? 1 : 0);
 
             if (current.Count > 0 && currentSize + additional > MaxRequestBytes)
             {

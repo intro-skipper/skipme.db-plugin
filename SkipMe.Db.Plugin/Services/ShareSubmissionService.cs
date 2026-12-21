@@ -7,9 +7,9 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,12 +25,12 @@ using SkipMe.Db.Plugin.Models;
 
 namespace SkipMe.Db.Plugin.Services;
 
-/// <summary>
-/// Builds and submits share payloads from Intro Skipper timestamps.
-/// </summary>
+/// <summary>Builds and submits Intro Skipper timestamps to SkipMe.db.</summary>
 public sealed class ShareSubmissionService
 {
-    private const string BaseUrl = "https://db.skipme.workers.dev";
+    private const int MaxRequestBytes = 100 * 1024 * 1024;
+
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly ILibraryManager _libraryManager;
     private readonly SegmentStore _segmentStore;
@@ -39,14 +39,12 @@ public sealed class ShareSubmissionService
     private readonly ILogger<ShareSubmissionService> _logger;
     private readonly string _introSkipperDbPath;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="ShareSubmissionService"/> class.
-    /// </summary>
+    /// <summary>Initializes a new instance of the <see cref="ShareSubmissionService"/> class.</summary>
     /// <param name="libraryManager">Jellyfin library manager.</param>
-    /// <param name="segmentStore">Local SkipMe segment store.</param>
+    /// <param name="segmentStore">Local segment store.</param>
     /// <param name="httpClientFactory">HTTP client factory.</param>
-    /// <param name="tvMazeClient">TVMaze API client used to fill in missing series IDs.</param>
-    /// <param name="applicationPaths">Application path provider.</param>
+    /// <param name="tvMazeClient">TVMaze client.</param>
+    /// <param name="applicationPaths">Application paths.</param>
     /// <param name="logger">Logger.</param>
     public ShareSubmissionService(
         ILibraryManager libraryManager,
@@ -61,15 +59,13 @@ public sealed class ShareSubmissionService
         _httpClientFactory = httpClientFactory;
         _tvMazeClient = tvMazeClient;
         _logger = logger;
-        _introSkipperDbPath = Path.Join(applicationPaths.DataPath, "introskipper", "introskipper.db");
+        _introSkipperDbPath = Path.Join(applicationPaths.DataPath, "introskipper", "introskipper-v2.db");
     }
 
-    /// <summary>
-    /// Shares enabled filtered items.
-    /// </summary>
-    /// <param name="request">Share request payload.</param>
+    /// <summary>Shares selected movies, episodes, and seasons.</summary>
+    /// <param name="request">Share request.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>Share run summary.</returns>
+    /// <returns>Summary of the share operation.</returns>
     public async Task<ShareSubmitResponse> ShareAsync(ShareSubmitRequest request, CancellationToken cancellationToken)
     {
         var filteredSeriesIds = ParseGuidSet(request.FilteredSeriesIds);
@@ -96,6 +92,10 @@ public sealed class ShareSubmissionService
             .Distinct()
             .ToList();
 
+        // Intro Skipper can derive a synthetic preview from the end of credits when
+        // its anime/post-credits option is enabled.  Those previews are local playback
+        // hints, not independently recorded segment data, so keep them out of both the
+        // share payload and the counts shown by the Share tab.
         var introSegmentsByItemId = LoadIntroSkipperSegments(allCandidateItemIds);
 
         var seasonRequests = BuildSeasonPayload(showCandidates, introSegmentsByItemId, ref skippedNoSegments);
@@ -115,8 +115,7 @@ public sealed class ShareSubmissionService
             };
         }
 
-        // Deduplicate each timestamp independently.  The request can still be sent as a
-        // batch, but one previously shared timestamp must not suppress any other item.
+        // Deduplicate timestamps independently so one shared item does not suppress another.
         var unsharedTimestamps = _segmentStore.GetUnsharedTimestamps(allTimestamps);
         var unsharedSet = new HashSet<SharedUploadTimestamp>(unsharedTimestamps);
         var skippedAlreadyShared = allTimestamps.Count - unsharedTimestamps.Count;
@@ -140,7 +139,7 @@ public sealed class ShareSubmissionService
             };
         }
 
-        var ok = false; // Set true by any batch that succeeds; preserves partial success.
+        var ok = false;
         var sharedSegments = 0;
         var sharedShowSeasons = 0;
         var sharedMovies = 0;
@@ -149,24 +148,22 @@ public sealed class ShareSubmissionService
 
         if (seasonRequests.Count > 0)
         {
-            var seasonResult = await SubmitAsync(http, "/v1/submit/season", seasonRequests, cancellationToken).ConfigureAwait(false);
-            if (seasonResult.Ok)
+            foreach (var seasonBatch in ChunkSeasonWriteRequests(seasonRequests))
             {
-                ok = true;
-                sharedSegments += seasonResult.Submitted;
-                sharedShowSeasons = seasonRequests.Count;
-                var seasonTimestamps = seasonRequests.SelectMany(s => s.Items).Select(i => i.Timestamp).ToList();
-                // The API only returns an aggregate count.  If it accepted a partial batch,
-                // there is no safe way to identify which individual timestamps were accepted.
-                // Leave the whole batch unrecorded so a retry cannot hide newly added segments.
-                if (seasonResult.Submitted == seasonTimestamps.Count)
+                var seasonResult = await SubmitAsync(http, "/submit/season", seasonBatch, cancellationToken).ConfigureAwait(false);
+                if (seasonResult.Ok)
                 {
-                    await _segmentStore.RecordSharedTimestampsAsync(seasonTimestamps).ConfigureAwait(false);
+                    ok = true;
+                    sharedSegments += seasonResult.Submitted;
+                    sharedShowSeasons += seasonBatch.Count;
+                    var seasonTimestamps = seasonBatch.SelectMany(s => s.Items).Select(i => i.Timestamp).ToList();
+                    // Record history only when the aggregate count confirms the whole batch.
+                    if (seasonResult.Submitted == seasonTimestamps.Count)
+                    {
+                        await _segmentStore.RecordSharedTimestampsAsync(seasonTimestamps).ConfigureAwait(false);
+                    }
                 }
-            }
-            else
-            {
-                if (!string.IsNullOrWhiteSpace(seasonResult.Error))
+                else if (!string.IsNullOrWhiteSpace(seasonResult.Error))
                 {
                     errors.Add($"Season share failed: {seasonResult.Error}");
                 }
@@ -175,23 +172,22 @@ public sealed class ShareSubmissionService
 
         if (movieRequests.Count > 0)
         {
-            var movieResult = await SubmitAsync(http, "/v1/submit/collection", movieRequests, cancellationToken).ConfigureAwait(false);
-            if (movieResult.Ok)
+            foreach (var movieBatch in ChunkWriteItems(movieRequests))
             {
-                ok = true;
-                sharedSegments += movieResult.Submitted;
-                sharedMovies = movieRequests.Count;
-                var movieTimestamps = movieRequests.Select(m => m.Timestamp).ToList();
-                // See the season batch above: only persist history when every individual
-                // timestamp in this request was confirmed by the aggregate response.
-                if (movieResult.Submitted == movieTimestamps.Count)
+                var movieResult = await SubmitAsync(http, "/submit/collection", movieBatch, cancellationToken).ConfigureAwait(false);
+                if (movieResult.Ok)
                 {
-                    await _segmentStore.RecordSharedTimestampsAsync(movieTimestamps).ConfigureAwait(false);
+                    ok = true;
+                    sharedSegments += movieResult.Submitted;
+                    sharedMovies += movieBatch.Count;
+                    var movieTimestamps = movieBatch.Select(m => m.Timestamp).ToList();
+                    // Record history only when the aggregate count confirms the whole batch.
+                    if (movieResult.Submitted == movieTimestamps.Count)
+                    {
+                        await _segmentStore.RecordSharedTimestampsAsync(movieTimestamps).ConfigureAwait(false);
+                    }
                 }
-            }
-            else
-            {
-                if (!string.IsNullOrWhiteSpace(movieResult.Error))
+                else if (!string.IsNullOrWhiteSpace(movieResult.Error))
                 {
                     errors.Add($"Movie share failed: {movieResult.Error}");
                 }
@@ -211,14 +207,11 @@ public sealed class ShareSubmissionService
         };
     }
 
-    /// <summary>
-    /// Gets valid, canonical Intro Skipper timestamps that have not already been shared,
-    /// grouped by Jellyfin item ID.
-    /// </summary>
-    /// <returns>Shareable timestamp counts keyed by Jellyfin item ID.</returns>
+    /// <summary>Gets unshared timestamps grouped by Jellyfin item.</summary>
+    /// <returns>Counts of shareable timestamps.</returns>
     public IReadOnlyDictionary<Guid, int> GetShareableSegmentCountsByItemId()
     {
-        if (!File.Exists(_introSkipperDbPath))
+        if (ResolveIntroSkipperDbPath() is null)
         {
             return new Dictionary<Guid, int>();
         }
@@ -238,6 +231,8 @@ public sealed class ShareSubmissionService
             return new Dictionary<Guid, int>();
         }
 
+        // Use the same Intro Skipper provenance filtering as ShareAsync so the Share
+        // tab never advertises synthetic credits-derived previews as uploadable.
         var introSegments = LoadIntroSkipperSegments([.. items.Keys]);
         var candidates = new List<SharedUploadTimestamp>();
 
@@ -331,7 +326,7 @@ public sealed class ShareSubmissionService
             return ([], 0);
         }
 
-        // Scope the query to only the filtered series so we don't scan the entire library.
+        // Restrict the query to the selected series.
         var episodes = _libraryManager
             .GetItemList(new InternalItemsQuery
             {
@@ -387,9 +382,7 @@ public sealed class ShareSubmissionService
             var seasonIds = BuildIdentifiers(season);
             var seriesIds = BuildIdentifiers(episode.Series);
 
-            // When the series has no known IDs, try TVMaze to fill in TVDB / IMDb.
-            // The client caches results by Jellyfin series ID, so each series is looked up at most once
-            // regardless of how many seasons or episodes it contains.
+            // Fill missing series IDs through the cached TVMaze client.
             if (!HasMovieMatchingStrategy(seriesIds) && episode.Series is { } series)
             {
                 var tvMazeIds = await _tvMazeClient.GetShowIdsAsync(
@@ -512,35 +505,165 @@ public sealed class ShareSubmissionService
         return requests;
     }
 
+    private static IEnumerable<List<SeasonSubmitRequest>> ChunkSeasonWriteRequests(
+        IReadOnlyList<SeasonSubmitRequest> requests)
+    {
+        var current = new List<SeasonSubmitRequest>();
+        var currentSize = 2;
+        SeasonSubmitRequest? activeSource = null;
+        SeasonSubmitRequest? activeRequest = null;
+
+        foreach (var request in requests)
+        {
+            var itemSizes = request.Items
+                .Select(item => GetJsonByteCount(item))
+                .ToList();
+            var emptyRequestSize = GetJsonByteCount(CopySeasonRequest(request, []));
+            var requestOverhead = emptyRequestSize - 2;
+
+            for (var i = 0; i < request.Items.Count; i++)
+            {
+                var itemSize = itemSizes[i];
+                var continuesActiveRequest = ReferenceEquals(activeSource, request);
+                var additionalSize = continuesActiveRequest
+                    ? itemSize + 1
+                    : requestOverhead + itemSize + (current.Count > 0 ? 1 : 0);
+
+                if (currentSize + additionalSize > MaxRequestBytes)
+                {
+                    if (current.Count > 0)
+                    {
+                        yield return current;
+                    }
+
+                    current = [];
+                    currentSize = 2;
+                    activeSource = null;
+                    activeRequest = null;
+                    continuesActiveRequest = false;
+                    additionalSize = requestOverhead + itemSize;
+                }
+
+                if (currentSize + additionalSize > MaxRequestBytes)
+                {
+                    throw new InvalidOperationException(
+                        "A single SkipMe.db season submission item exceeds the 100 MiB request body limit.");
+                }
+
+                if (!continuesActiveRequest)
+                {
+                    activeRequest = CopySeasonRequest(request, []);
+                    current.Add(activeRequest);
+                    activeSource = request;
+                }
+
+                activeRequest!.Items.Add(request.Items[i]);
+                currentSize += additionalSize;
+            }
+
+            if (request.Items.Count == 0 && current.Count == 0)
+            {
+                // Empty season payloads are normally filtered before chunking, but
+                // do not emit an empty request if one reaches this method.
+                activeSource = null;
+                activeRequest = null;
+            }
+        }
+
+        if (current.Count > 0)
+        {
+            yield return current;
+        }
+    }
+
+    private static IEnumerable<List<T>> ChunkWriteItems<T>(IReadOnlyList<T> items)
+    {
+        var current = new List<T>();
+        var currentSize = 2;
+
+        foreach (var item in items)
+        {
+            var itemSize = GetJsonByteCount(item);
+            var additionalSize = itemSize + (current.Count > 0 ? 1 : 0);
+
+            if (currentSize + additionalSize > MaxRequestBytes)
+            {
+                if (current.Count > 0)
+                {
+                    yield return current;
+                }
+
+                current = [];
+                currentSize = 2;
+                additionalSize = itemSize;
+            }
+
+            if (currentSize + additionalSize > MaxRequestBytes)
+            {
+                throw new InvalidOperationException(
+                    "A single SkipMe.db submission item exceeds the 100 MiB request body limit.");
+            }
+
+            current.Add(item);
+            currentSize += additionalSize;
+        }
+
+        if (current.Count > 0)
+        {
+            yield return current;
+        }
+    }
+
+    private static int GetJsonByteCount<T>(T value)
+    {
+        return JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions).Length;
+    }
+
+    private static SeasonSubmitRequest CopySeasonRequest(
+        SeasonSubmitRequest source,
+        List<SeasonSubmitItem> items)
+    {
+        return new SeasonSubmitRequest
+        {
+            TvdbSeriesId = source.TvdbSeriesId,
+            TvdbSeasonId = source.TvdbSeasonId,
+            TmdbId = source.TmdbId,
+            ImdbSeriesId = source.ImdbSeriesId,
+            AniListId = source.AniListId,
+            Season = source.Season,
+            Items = items,
+        };
+    }
+
+    private static SqliteConnection OpenReadOnly(string dbPath)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadOnly,
+        }.ToString());
+        connection.Open();
+        return connection;
+    }
+
+    private string? ResolveIntroSkipperDbPath()
+    {
+        return File.Exists(_introSkipperDbPath) ? _introSkipperDbPath : null;
+    }
+
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "IN-clause placeholders are generated internally and each value is parameterized.")]
     private Dictionary<Guid, IReadOnlyDictionary<string, SegmentRange>> LoadIntroSkipperSegments(List<Guid> itemIds)
     {
-        if (itemIds.Count == 0 || !File.Exists(_introSkipperDbPath))
+        var dbPath = ResolveIntroSkipperDbPath();
+        if (itemIds.Count == 0 || dbPath is null)
         {
             return [];
         }
 
-        var connectionString = new SqliteConnectionStringBuilder
-        {
-            DataSource = _introSkipperDbPath,
-            Mode = SqliteOpenMode.ReadOnly,
-        }.ToString();
+        using var connection = OpenReadOnly(dbPath);
 
-        using var connection = new SqliteConnection(connectionString);
-        connection.Open();
-
-        // The IsUserProvided column was added in a later version of Intro Skipper.
-        // Check once whether it exists so older databases continue to work.
-        using var checkCol = connection.CreateCommand();
-        checkCol.CommandText = "SELECT COUNT(*) FROM pragma_table_info('DbSegment') WHERE name = 'IsUserProvided'";
-        var hasIsUserProvided = (long)(checkCol.ExecuteScalar() ?? 0L) > 0;
-
-        // Internal tracking dict: segment type -> (range, isUserProvided).
-        // User-provided segments (saved via the segment editor) take priority over
-        // auto-detected ones of the same type.
+        // Track each range and its source.
         var tracking = new Dictionary<Guid, Dictionary<string, (SegmentRange Range, bool IsUserProvided)>>();
-
-        var selectFields = hasIsUserProvided ? "ItemId, Type, Start, End, IsUserProvided" : "ItemId, Type, Start, End";
 
         const int chunkSize = 400;
         for (var offset = 0; offset < itemIds.Count; offset += chunkSize)
@@ -551,9 +674,7 @@ public sealed class ShareSubmissionService
 
             for (var i = 0; i < chunk.Count; i++)
             {
-                // EF Core's SQLite Guid representation is normally the dashed (D)
-                // format, but older databases and manually migrated databases may
-                // contain the compact (N) format. Match both representations.
+                // Support dashed and compact GUID formats.
                 var dashedParameterName = $"@itemD{i}";
                 var compactParameterName = $"@itemN{i}";
                 placeholders.Add(dashedParameterName);
@@ -563,9 +684,8 @@ public sealed class ShareSubmissionService
             }
 
             command.CommandText = $"""
-                SELECT {selectFields}
-                FROM DbSegment
-                WHERE Type IN (0, 1, 2, 3)
+                SELECT ItemId, Type, StartTicks / 10000000.0, EndTicks / 10000000.0, Source = 5, Source
+                FROM Segments WHERE State = 0 AND Type IN (0, 1, 2, 3)
                   AND ItemId COLLATE NOCASE IN ({string.Join(",", placeholders)})
                 """;
 
@@ -589,7 +709,17 @@ public sealed class ShareSubmissionService
                     continue;
                 }
 
-                var isUserProvided = hasIsUserProvided && !reader.IsDBNull(4) && reader.GetBoolean(4);
+                var isUserProvided = !reader.IsDBNull(4) && reader.GetBoolean(4);
+
+                // Intro Skipper's CreditsDerived source is the synthetic preview
+                // created from the end of credits by the "assume after credits"
+                // setting. Do not publish it as a real preview. Other preview
+                // sources, including manual segment-editor entries, remain valid.
+                var source = reader.IsDBNull(5) ? (int?)null : reader.GetInt32(5);
+                if (segment.Equals("preview", StringComparison.OrdinalIgnoreCase) && source == 4)
+                {
+                    continue;
+                }
 
                 if (!tracking.TryGetValue(itemId, out var perType))
                 {
@@ -605,12 +735,12 @@ public sealed class ShareSubmissionService
                 }
                 else if (isUserProvided && !existing.IsUserProvided)
                 {
-                    // Segment-editor entries take priority over auto-detected ones.
+                    // Prefer entries from the segment editor.
                     perType[segment] = (range, isUserProvided);
                 }
                 else if (isUserProvided == existing.IsUserProvided && startMs < existing.Range.StartMs)
                 {
-                    // Among same-priority segments, keep the earliest (mirrors Intro Skipper's own selection).
+                    // Break ties with the earliest segment.
                     perType[segment] = (range, isUserProvided);
                 }
             }
@@ -661,8 +791,10 @@ public sealed class ShareSubmissionService
 
     private static int? TryGetIntProviderId(BaseItem? item, string provider)
     {
+        // Ignore negative provider IDs used as placeholders.
         if (item?.ProviderIds.TryGetValue(provider, out var raw) == true
-            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            && parsed > 0)
         {
             return parsed;
         }
@@ -695,27 +827,14 @@ public sealed class ShareSubmissionService
 
     private async Task<SubmitResult> SubmitAsync<TRequest>(HttpClient client, string path, TRequest payload, CancellationToken cancellationToken)
     {
-        var url = new Uri($"{BaseUrl}{path}");
-        var endpoint = path.Trim('/').Split('/')[^1];
+        var url = new Uri($"{ApiConfiguration.Url.TrimEnd('/')}{path}");
 
         try
         {
-            using var httpResponse = await client.PostAsJsonAsync(url, payload, cancellationToken).ConfigureAwait(false);
+            using var httpResponse = await client.PostAsJsonAsync(url, payload, JsonOptions, cancellationToken).ConfigureAwait(false);
             if (!httpResponse.IsSuccessStatusCode)
             {
                 var body = await httpResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                if (httpResponse.StatusCode == HttpStatusCode.InternalServerError)
-                {
-                    _logger.LogWarning(
-                        "SkipMe.db {Endpoint} returned HTTP 500; this may indicate that a usage limit was exceeded",
-                        endpoint);
-
-                    return new SubmitResult(
-                        false,
-                        0,
-                        $"HTTP 500 Internal Server Error: {body}");
-                }
-
                 return new SubmitResult(false, 0, $"HTTP {(int)httpResponse.StatusCode}: {body}");
             }
 

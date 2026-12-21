@@ -1,49 +1,64 @@
 # SkipMe.db Jellyfin Plugin
 
-SkipMe.db is a Jellyfin media segment provider that downloads crowd-sourced
-intro, credits, recap, preview, and commercial timestamps from the SkipMe.db API
-and exposes them through Jellyfin's media segments API.
+SkipMe.db is a Jellyfin 12 media-segment provider. It downloads crowd-sourced
+intro, recap, credits, and preview timestamps from SkipMe.db, stores them in a
+local SQLite cache, and exposes them to Jellyfin for movies and TV episodes.
 
-The plugin stores synced timestamps locally, lets you disable synced segments by
-library, series, season, or movie, and can share locally saved Intro Skipper
-timestamps back to SkipMe.db.
+The plugin also provides an opt-in Share workflow that submits eligible local
+timestamps from Intro Skipper back to SkipMe.db.
 
-> [!CAUTION]
-> Restrictions are in place due to bandwidth limitations, not as a means to hoard data.
+<div align="center">
+  <br/>
+  <p align="center">
+    <a href="https://discord.gg/QB9U47BpX6"><img src="https://invidget.switchblade.xyz/AYZ7RJ3BuA"></a>
+  </p>
+</div>
 
 ## Requirements
 
-- Jellyfin 12.0.0-rc2 or newer compatible 12 builds
+- Jellyfin 12.0.0-rc2 or a compatible Jellyfin 12 build
 - .NET 10 runtime support on the Jellyfin host
-- Network access from Jellyfin to:
-  - `https://db.skipme.workers.dev`
-  - `https://api.tvmaze.com` when sharing show timestamps that need missing
-    external IDs resolved
+- Network access from Jellyfin to the configured SkipMe.db service
+- Intro Skipper installed and populated locally if the Share tab is used
+- Optional network access to TVMaze when sharing shows with missing external IDs
 
 ## Installation
 
 1. Download the latest `SkipMe.db-plugin-*.zip` from the project releases.
-2. Extract `SkipMe.Db.Plugin.dll`.
+2. Extract `SkipMe.Db.Plugin.dll` from the archive.
 3. Copy the DLL into Jellyfin's plugin directory, for example:
    - Linux: `/var/lib/jellyfin/plugins/SkipMe.db/`
    - Windows: `%ProgramData%\Jellyfin\Server\plugins\SkipMe.db\`
 4. Restart Jellyfin.
-5. Confirm that `SkipMe.db` appears under Dashboard -> Plugins.
+5. Confirm that `SkipMe.db` appears under Dashboard → Plugins.
 
-## First Sync
+## Synchronization
 
-The plugin adds a scheduled task named `Sync SkipMe.db Segment Database` in the
-`Intro Skipper` task category.
+The visible `Sync SkipMe.db Segment Database` scheduled task runs in the
+`Intro Skipper` category. Its default trigger is daily at 01:00 local time.
+Manual and scheduled attempts are rate-limited to one attempt every eight
+hours, and overlapping runs are rejected.
 
-To populate the local segment database immediately:
+Each run scans non-virtual movies and TV episodes in the Jellyfin library. It:
 
-1. Go to Dashboard -> Scheduled Tasks.
-2. Run `Sync SkipMe.db Segment Database`.
-3. After a successful sync, the plugin queues Intro Skipper's segment detection
-   when integration is enabled and a compatible Intro Skipper is installed, or
-   Jellyfin's media segment scan when running standalone.
+- Uses TMDB, TVDB, IMDb, and AniList identifiers when available.
+- Groups episodes into series lookups when possible.
+- Falls back to an individual media lookup when a series lookup is not possible.
+- Matches series timestamps to the local file duration within five seconds.
+- Stores one valid timestamp per segment type for each item.
+- Retries items that returned no timestamps on a later run.
+- Preserves the existing cache if the run is cancelled, incomplete, or the
+  remote usage limit is reached.
+- Queues segment analysis after a successful full sync: Intro Skipper detection
+  when integration is enabled and compatible, or Jellyfin's media-segment scan
+  when running standalone.
 
-By default, the sync task runs weekly on Sunday at 1:00 AM.
+To run a sync immediately, open Dashboard → Scheduled Tasks and run
+`Sync SkipMe.db Segment Database`.
+
+Requests are paced and split into batches to respect the SkipMe.db service's
+request limits. A temporary service failure does not remove previously cached
+segments.
 
 ## Intro Skipper Integration
 
@@ -76,91 +91,98 @@ registered. The local SkipMe database and other providers' segments are untouche
 Cleanup failures are logged and retried; Intro Skipper publishes replacement
 segments asynchronously according to its own mirroring settings.
 
-## Enabling, Disabling, and Priority
+## Enabling the provider
 
-Jellyfin controls media segment providers per library. For standalone SkipMe.db:
+Jellyfin controls media-segment providers per library. For standalone SkipMe.db:
 
-1. Navigate to Dashboard -> Libraries -> Libraries.
-2. Open the desired library menu (`...`) -> Manage library.
-3. Scroll to `Media segment providers`.
+1. Open Dashboard → Libraries → Libraries.
+2. Open the desired library menu (`...`) and choose Manage library.
+3. Find Media segment providers.
 4. Enable `SkipMe.db` and adjust provider priority as needed.
 
-Inside the plugin settings page, the `Sync` tab lets you suppress synced
-SkipMe.db data for individual series, seasons, or movies. Disabled items remain
-in the local database, but the plugin does not surface them to Jellyfin.
+The provider supports movies and TV episodes. Invalid or unknown timestamp
+data is ignored.
 
-Specials seasons, season 0, are disabled by default. Enable a specials season
-explicitly in the plugin settings if you want those timestamps to appear.
+## Plugin settings
 
-## Plugin Settings
+Open Dashboard → Plugins → SkipMe.db.
 
-Open Dashboard -> Plugins -> SkipMe.db.
+### Sync
 
-- `Sync` tab: choose which synced SkipMe.db segments Jellyfin can use.
-- `Share` tab: choose which local Intro Skipper timestamps to upload to
-  SkipMe.db.
-- Filter box: search large libraries before changing toggles or sharing.
-- `Save Settings`: persists the current Sync tab enable/disable choices.
-- `Share Enabled Items`: submits the currently enabled Share tab items.
+The Sync tab controls which locally synchronized segments Jellyfin may use.
+Its displayed counts come only from SkipMe.db's local cache; Intro Skipper's
+database is not used for this tab.
 
-Library-level provider disabling in Jellyfin is respected by the settings page:
-libraries where `SkipMe.db` is disabled as a media segment provider are hidden
-from the plugin item list.
+- Toggle an entire library, series, season, or movie.
+- Expand a series to manage individual seasons.
+- Season 0 (Specials) is disabled by default and must be explicitly enabled.
+- Disabled items remain cached but are not surfaced to Jellyfin.
+- Save changes with `Save Settings`.
 
-## Sharing Segments to SkipMe.db
+Libraries where `SkipMe.db` is disabled as a Jellyfin media-segment provider
+are not shown. The filter searches displayed library items, and large-library
+truncation notices are shown when Jellyfin limits an item query.
 
-The Share tab reads timestamps from Intro Skipper's local database at
-`introskipper/introskipper.db` under Jellyfin's data directory.
+### Share
 
-Sharing behavior:
+The Share tab reads official segment rows from Intro Skipper's SQLite database.
+Its counts show eligible timestamps that have not already been shared through
+this plugin. Sharing is opt-in: items start disabled on each page load, and
+only enabled movies, series, and seasons are submitted.
 
-- Only items enabled in the Share tab are submitted.
-- Existing local share history is used to avoid re-submitting the same timestamp
-  within a one second tolerance.
-- Segment editor entries are preferred over auto-detected timestamps when both
-  exist for the same item and segment type.
-- Movies require duration plus at least one supported provider ID: TMDb, IMDb,
-  TVDB, or AniList.
-- Shows use season, episode, duration, and available provider IDs. If series IDs
-  are missing, the plugin may query TVMaze to fill in TVDB or IMDb IDs.
+Sharing requires a valid media duration and at least one supported external
+identifier. Show submissions use episode, season, and series metadata as
+available; TVMaze may be queried to fill missing TVDB or IMDb show IDs.
 
-After a share finishes, the settings page reports how many segments were shared
-and how many were skipped because they were already shared, missing metadata, or
-had no local Intro Skipper timestamps.
+The Share workflow:
 
-## Building from Source
+- Supports movies and TV episodes.
+- Uses one canonical timestamp per segment type and item.
+- Excludes Intro Skipper `CreditsDerived` preview rows created by its
+  after-credits preview option. Other recorded preview sources remain eligible.
+- Deduplicates against local share history within one second for the item,
+  segment type, start, end, and duration.
+- Records successful submissions in the local share history so they are not
+  repeatedly uploaded.
+- Reports shared timestamps, already-shared timestamps, missing metadata, and
+  items without valid Intro Skipper timestamps.
 
-Prerequisites:
+Season 0 is also disabled by default in the Share tab and must be explicitly
+enabled for sharing.
 
-- .NET SDK 10.x
-- Node.js 22.x
-- npm
+## Local data
 
-Build the plugin:
+The plugin maintains a local SQLite cache for synchronized segments, sync
+metadata, and share history. Older cache formats are migrated or retired when
+possible. Intro Skipper's database is read-only input for the Share workflow.
+
+## HTTP endpoints
+
+The settings page uses these elevated Jellyfin API endpoints:
+
+- `GET /SkipMeDb/Segments/Counts` — counts from the local SkipMe.db cache.
+- `GET /SkipMeDb/Share/Counts` — unshared eligible Intro Skipper counts.
+- `POST /SkipMeDb/Share` — queues the selected Share-tab items and returns a job ID.
+- `GET /SkipMeDb/Share/{jobId}` — gets the status and result of a share job.
+
+## Building from source
+
+The project targets `net10.0` and Jellyfin 12. A SkipMe.db service URL is
+required at build time through the `SkipMeApiUrl` MSBuild property or the
+`API_URL` environment variable:
 
 ```powershell
 npm ci --prefix web
 dotnet restore SkipMe.Db.Plugin.sln
-dotnet build SkipMe.Db.Plugin.sln --configuration Release --no-restore
+dotnet build SkipMe.Db.Plugin.sln --configuration Release --no-restore -p:SkipMeApiUrl=https://your-skipme-service.example
 dotnet test SkipMe.Db.Plugin.sln --configuration Release --no-build
 ```
 
-The web settings UI is built automatically during the .NET build and embedded in
-the plugin assembly. The release DLL is written to:
-
-```text
-SkipMe.Db.Plugin/bin/Release/net10.0/SkipMe.Db.Plugin.dll
-```
-
-For front-end-only development:
-
-```powershell
-cd web
-npm ci
-npm run dev
-```
+The build runs the web configuration-page build automatically. Node.js/npm are
+required for that step; dependencies are installed with `npm ci` when
+`web/node_modules` is absent.
 
 ## License
 
-This project is licensed under the GPL-3.0-only license. See `LICENSE` and
-`NOTICE` for details.
+This project is licensed under the GPL-3.0-only license. See [LICENSE](LICENSE)
+and [NOTICE](NOTICE) for details.

@@ -11,6 +11,7 @@ using MediaBrowser.Model;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Serialization;
 using MediaBrowser.Model.Tasks;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using SkipMe.Db.Plugin.Configuration;
@@ -180,6 +181,7 @@ public sealed class SegmentProviderTests : IDisposable
     public void Dispose()
     {
         _store.Dispose();
+        SqliteConnection.ClearAllPools();
         Directory.Delete(_directory, true);
     }
 

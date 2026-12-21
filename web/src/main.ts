@@ -24,8 +24,6 @@ import {
 // ── Constants ──────────────────────────────────────────────────────────────────
 const ROOT_SELECTOR = "#skipme-root";
 const OBSERVER_TIMEOUT_MS = 30_000;
-const SKIPME_PROVIDER_NAME = "skipme.db";
-const SKIPME_PROVIDER_ID = "4dbabcc18d37fdc81c1dd513a47b70cb";
 const SYNC_DESCRIPTION =
   "Toggle crowd-sourced segment data on or off for individual libraries, series, seasons, or movies. Segments remain in the local database but will not be surfaced to Jellyfin when disabled.";
 const SHARE_DESCRIPTION =
@@ -36,6 +34,7 @@ interface UnifiedSection {
   libraryId: string;
   libraryName: string;
   collectionType: string | null;
+  providerEnabled: boolean;
   seriesItems: BaseItem[];
   movieItems: BaseItem[];
   seriesTotalCount: number;
@@ -650,6 +649,18 @@ function renderLibrarySections(): void {
     heading.textContent = section.libraryName;
     header.appendChild(heading);
 
+    if (!section.providerEnabled) {
+      sectionEl.classList.add("skipme-library-provider-disabled");
+      const status = document.createElement("span");
+      status.className = "skipme-library-disabled-status";
+      status.textContent = "Disabled by library settings";
+      status.title = "Enable the SkipMe.db segment provider in Jellyfin's library settings to manage this library.";
+      header.appendChild(status);
+      sectionEl.appendChild(header);
+      sectionsEl.appendChild(sectionEl);
+      continue;
+    }
+
     const libraryEnabled = isLibraryEnabled(section);
     const libraryToggle = createToggle(
       "skipme-library-" + section.libraryId,
@@ -702,21 +713,19 @@ function isSkipMeEnabledForLibrary(
   virtualFoldersById: Map<string, VirtualFolderInfo>,
   virtualFoldersByName: Map<string, VirtualFolderInfo>,
 ): boolean {
-  const byId = virtualFoldersById.get(library.Id);
-  const byName = virtualFoldersByName.get((library.Name ?? "").toLowerCase());
-  const folder = byId ?? byName;
+  const folder = virtualFoldersById.get(library.Id) ??
+    virtualFoldersByName.get((library.Name ?? "").toLowerCase());
 
-  if (!folder) {
-    return true;
-  }
+  if (!folder) return true;
 
   const disabledProviders = new Set(
     (folder.LibraryOptions?.DisabledMediaSegmentProviders ?? [])
-      .map((p) => p?.toLowerCase())
-      .filter((p): p is string => !!p),
+      .map((provider) => provider?.toLowerCase())
+      .filter((provider): provider is string => !!provider),
   );
 
-  return !disabledProviders.has(SKIPME_PROVIDER_ID) && !disabledProviders.has(SKIPME_PROVIDER_NAME);
+  return !disabledProviders.has("4dbabcc18d37fdc81c1dd513a47b70cb") &&
+    !disabledProviders.has("skipme.db");
 }
 
 // ── Initialisation ─────────────────────────────────────────────────────────────
@@ -762,43 +771,35 @@ function init(): void {
       const virtualFoldersById = new Map<string, VirtualFolderInfo>();
       const virtualFoldersByName = new Map<string, VirtualFolderInfo>();
       for (const folder of virtualFolders) {
-        const itemId = folder.ItemId;
-        if (itemId) {
-          virtualFoldersById.set(itemId, folder);
-        }
-
+        if (folder.ItemId) virtualFoldersById.set(folder.ItemId, folder);
         const name = (folder.Name ?? "").toLowerCase();
-        if (name) {
-          virtualFoldersByName.set(name, folder);
-        }
+        if (name) virtualFoldersByName.set(name, folder);
       }
-
-      const enabledLibraries = libraries.filter((lib) =>
-        isSkipMeEnabledForLibrary(lib, virtualFoldersById, virtualFoldersByName));
 
       // ── Fetch items per library ──────────────────────────────────────────────
       // Passing ParentId=<lib.Id> to the Items query ensures Jellyfin resolves
       // the virtual view ID correctly, avoiding the mismatch that occurs when
       // trying to match item.ParentId against view IDs after a global fetch.
-      const sectionPromises = enabledLibraries.map(async (lib) => {
+      const sectionPromises = libraries.map(async (lib) => {
+        const providerEnabled = isSkipMeEnabledForLibrary(lib, virtualFoldersById, virtualFoldersByName);
         const ct = lib.CollectionType ?? null;
         let seriesItems: BaseItem[] = [];
         let seriesTotalCount = 0;
         let movieItems: BaseItem[] = [];
         let moviesTotalCount = 0;
 
-        if (ct === "tvshows" || ct === null) {
+        if (providerEnabled && (ct === "tvshows" || ct === null)) {
           const r = await fetchSeriesForLibrary(lib.Id).catch(() => ({ items: [] as BaseItem[], total: 0 }));
           seriesItems = r.items;
           seriesTotalCount = r.total;
         }
-        if (ct === "movies" || ct === null) {
+        if (providerEnabled && (ct === "movies" || ct === null)) {
           const r = await fetchMoviesForLibrary(lib.Id).catch(() => ({ items: [] as BaseItem[], total: 0 }));
           movieItems = r.items;
           moviesTotalCount = r.total;
         }
 
-        return { lib, seriesItems, seriesTotalCount, movieItems, moviesTotalCount };
+        return { lib, providerEnabled, seriesItems, seriesTotalCount, movieItems, moviesTotalCount };
       });
 
       const sectionResults = await Promise.all(sectionPromises);
@@ -807,11 +808,13 @@ function init(): void {
       // Build unified sections, skipping empty libraries.
       // Sort: tvshows first (0), movies second (1), other last (2).
       unifiedSections = sectionResults
-        .filter(({ seriesItems, movieItems }) => seriesItems.length > 0 || movieItems.length > 0)
-        .map(({ lib, seriesItems, seriesTotalCount, movieItems, moviesTotalCount }) => ({
+        .filter(({ providerEnabled, seriesItems, movieItems }) =>
+          !providerEnabled || seriesItems.length > 0 || movieItems.length > 0)
+        .map(({ lib, providerEnabled, seriesItems, seriesTotalCount, movieItems, moviesTotalCount }) => ({
           libraryId: lib.Id,
           libraryName: lib.Name ?? "Library",
           collectionType: lib.CollectionType ?? null,
+          providerEnabled,
           seriesItems,
           seriesTotalCount,
           movieItems,
@@ -1019,14 +1022,14 @@ function buildPageHTML(): string {
         <label class="skipme-integration-label" for="skipme-intro-skipper-integration">
           <input id="skipme-intro-skipper-integration" type="checkbox" disabled
                  aria-describedby="skipme-integration-help skipme-integration-restart" />
-          <span>Use Intro Skipper for segment analysis</span>
+          <span>Use SkipMe.db as Intro Skipper's authoritative source</span>
         </label>
         <p id="skipme-integration-help" class="skipme-integration-help">
-          Off by default. When a compatible Intro Skipper is installed, use authoritative SkipMe matches
-          in Intro Skipper's segment analysis instead of the standalone SkipMe provider.
+          When enabled, Intro Skipper uses matching SkipMe.db segments as its authoritative segment data.
+          A compatible Intro Skipper installation is required.
         </p>
         <p id="skipme-integration-restart" class="skipme-integration-help skipme-integration-restart">
-          Restart Jellyfin after changing and saving this setting. Changes do not take effect until restart.
+          Changing this setting requires a Jellyfin restart.
         </p>
       </div>
 

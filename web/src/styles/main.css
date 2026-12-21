@@ -539,3 +539,14 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
 }
+
+.skipme-library-provider-disabled {
+    opacity: 0.65;
+}
+
+.skipme-library-disabled-status {
+    color: #f5a623;
+    font-size: 0.78em;
+    font-weight: 600;
+    flex-shrink: 0;
+}

@@ -49,15 +49,51 @@ Each run scans non-virtual movies and TV episodes in the Jellyfin library. It:
 - Retries items that returned no timestamps on a later run.
 - Preserves the existing cache if the run is cancelled, incomplete, or the
   remote usage limit is reached.
-- Triggers Jellyfin's media-segment scan after a successful full sync.
+- Queues segment analysis after a successful full sync: Intro Skipper detection
+  when integration is enabled and compatible, or Jellyfin's media-segment scan
+  when running standalone.
+
+To run a sync immediately, open Dashboard → Scheduled Tasks and run
+`Sync SkipMe.db Segment Database`.
 
 Requests are paced and split into batches to respect the SkipMe.db service's
 request limits. A temporary service failure does not remove previously cached
 segments.
 
+## Intro Skipper Integration
+
+Intro Skipper integration is **off by default**, including for existing SkipMe.db
+installations. Installing both plugins does not change the standalone provider.
+To opt in, open SkipMe.db's **Sync** tab, enable **Use Intro Skipper for segment
+analysis**, save settings, and restart Jellyfin.
+
+When that preference is enabled and Intro Skipper exposes the compatible integration
+API, SkipMe.db supplies its local timestamps to Intro Skipper instead of registering
+as a separate Jellyfin media segment provider. Intro Skipper treats available
+SkipMe timestamps as authoritative and publishes the resulting segments. Saving
+SkipMe's item enable/disable settings also queues Intro Skipper detection while
+integrated mode is active.
+
+The Sync and Share tabs and the SkipMe.db API remain available in both modes.
+Series, season, movie, specials, and existing per-library SkipMe.db exclusions
+remain respected by the integrated source. In integrated mode, enable Intro
+Skipper as the library's Jellyfin segment provider; SkipMe.db no longer appears as
+a separate provider. If integration is off, the saved preference cannot be read, or
+Intro Skipper is absent or incompatible, SkipMe.db keeps its standalone provider
+behavior. Restart Jellyfin after changing the integration preference or installing
+or removing either plugin. Saving the preference does not switch the running
+provider; the new choice takes effect on restart.
+
+Once Jellyfin finishes startup, integrated mode queues initial Intro Skipper
+detection and removes legacy SkipMe-owned rows from Jellyfin's segment database.
+Jellyfin already hides these rows when the standalone provider is no longer
+registered. The local SkipMe database and other providers' segments are untouched.
+Cleanup failures are logged and retried; Intro Skipper publishes replacement
+segments asynchronously according to its own mirroring settings.
+
 ## Enabling the provider
 
-Jellyfin controls media-segment providers per library:
+Jellyfin controls media-segment providers per library. For standalone SkipMe.db:
 
 1. Open Dashboard → Libraries → Libraries.
 2. Open the desired library menu (`...`) and choose Manage library.
@@ -71,9 +107,9 @@ data is ignored.
 
 Open Dashboard → Plugins → SkipMe.db.
 
-### Skip
+### Sync
 
-The Skip tab controls which locally synchronized segments Jellyfin may use.
+The Sync tab controls which locally synchronized segments Jellyfin may use.
 Its displayed counts come only from SkipMe.db's local cache; Intro Skipper's
 database is not used for this tab.
 
@@ -136,7 +172,11 @@ required at build time through the `SkipMeApiUrl` MSBuild property or the
 `API_URL` environment variable:
 
 ```powershell
-dotnet build SkipMe.Db.Plugin.sln -p:SkipMeApiUrl=https://your-skipme-service.example
+npm ci --prefix web
+npm test --prefix web
+dotnet restore SkipMe.Db.Plugin.sln
+dotnet build SkipMe.Db.Plugin.sln --configuration Release --no-restore -p:SkipMeApiUrl=https://your-skipme-service.example
+dotnet test SkipMe.Db.Plugin.sln --configuration Release --no-build
 ```
 
 The build runs the web configuration-page build automatically. Node.js/npm are
